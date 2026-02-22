@@ -1,0 +1,393 @@
+import type { Express } from "express";
+import type { Server } from "http";
+import { WebSocketServer, WebSocket } from "ws";
+import { storage } from "./storage";
+import { api } from "@shared/routes";
+import { WS_EVENTS } from "@shared/schema";
+import { z } from "zod";
+
+function checkWin(board: any[], team: "green" | "orange"): string[] | null {
+  const grid = new Map<string, any>();
+  board.forEach(c => grid.set(c.id, c));
+
+  const getNeighbors = (r: number, c: number) => {
+    const isEven = r % 2 === 0;
+    const neighbors = [
+      [r, c - 1], [r, c + 1],
+      [r - 1, isEven ? c - 1 : c], [r - 1, isEven ? c : c + 1],
+      [r + 1, isEven ? c - 1 : c], [r + 1, isEven ? c : c + 1]
+    ];
+    return neighbors.map(([nr, nc]) => `${nr}-${nc}`).filter(id => grid.has(id) && grid.get(id).color === team);
+  };
+
+  let starts: string[] = [];
+  if (team === "green") {
+    starts = board.filter(c => c.color === team && c.row === 0).map(c => c.id);
+  } else {
+    starts = board.filter(c => c.color === team && c.col === 0).map(c => c.id);
+    // User said "Right to Left", so we also check if starting from col 4 is better,
+    // but a connection from 0 to 4 is the same as 4 to 0. So starting at 0 is fine.
+  }
+
+  for (const start of starts) {
+    const queue: {id: string, path: string[]}[] = [{id: start, path: [start]}];
+    const visited = new Set<string>();
+    visited.add(start);
+
+    while (queue.length > 0) {
+      const {id, path} = queue.shift()!;
+      const cell = grid.get(id);
+      
+      if (team === "green" && cell.row === 4) return path;
+      if (team === "orange" && cell.col === 4) return path;
+
+      const neighbors = getNeighbors(cell.row, cell.col);
+      for (const n of neighbors) {
+        if (!visited.has(n)) {
+          visited.add(n);
+          queue.push({id: n, path: [...path, n]});
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export async function registerRoutes(httpServer: Server, app: Express): Promise<Server> {
+  const wss = new WebSocketServer({ server: httpServer, path: "/api/ws" });
+  const roomClients = new Map<string, Set<WebSocket>>();
+
+  async function broadcastRoom(roomId: string) {
+    const clients = roomClients.get(roomId);
+    if (!clients) return;
+    const room = await storage.getRoom(roomId);
+    if (!room) return;
+    const msg = JSON.stringify({ type: WS_EVENTS.ROOM_UPDATE, payload: room });
+    Array.from(clients).forEach(client => {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(msg);
+      }
+    });
+  }
+
+  wss.on("connection", (ws, req) => {
+    const url = new URL(req.url!, `http://${req.headers.host}`);
+    const roomId = url.searchParams.get("roomId");
+    if (!roomId) {
+      ws.close();
+      return;
+    }
+
+    if (!roomClients.has(roomId)) {
+      roomClients.set(roomId, new Set());
+    }
+    roomClients.get(roomId)!.add(ws);
+
+    storage.getRoom(roomId).then(room => {
+      if (room && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: WS_EVENTS.ROOM_UPDATE, payload: room }));
+      }
+    });
+
+    ws.on("close", () => {
+      const clients = roomClients.get(roomId);
+      if (clients) {
+        clients.delete(ws);
+        if (clients.size === 0) roomClients.delete(roomId);
+      }
+    });
+  });
+
+  app.post(api.rooms.create.path, async (req, res) => {
+    try {
+      console.log("Creating room with body:", req.body);
+      const { hostName } = api.rooms.create.input.parse(req.body);
+      const room = await storage.createRoom(hostName);
+      const player = await storage.createPlayer(room.id, hostName, "host");
+      // Note: room from createRoom already has players array (empty), 
+      // but we need to return the one with the host player.
+      const roomWithPlayer = await storage.getRoom(room.id);
+      res.status(201).json({ room: roomWithPlayer, player });
+    } catch (err) {
+      console.error("Room creation error:", err);
+      if (err instanceof z.ZodError) {
+        res.status(400).json({ message: err.errors[0].message });
+      } else {
+        res.status(500).json({ message: "Internal error: " + (err instanceof Error ? err.message : String(err)) });
+      }
+    }
+  });
+
+  app.post("/api/rooms/:roomId/join", async (req, res) => {
+    try {
+      const { roomId } = req.params;
+      console.log(`Player joining room ${roomId} with body:`, req.body);
+      const { playerName } = api.rooms.join.input.parse(req.body);
+      
+      const room = await storage.getRoom(roomId);
+      if (!room) return res.status(404).json({ message: "الroom غير موجودة" });
+
+      // Check if player already exists in this room (by name)
+      const existingPlayer = room.players.find(p => p.name === playerName);
+      if (existingPlayer) {
+        return res.status(200).json({ room, player: existingPlayer });
+      }
+
+      // Auto assign team if room has space
+      const greenPlayers = room.players.filter(p => p.team === "green");
+      const orangePlayers = room.players.filter(p => p.team === "orange");
+      
+      let team: "green" | "orange";
+      if (greenPlayers.length < 4 && (greenPlayers.length <= orangePlayers.length || orangePlayers.length >= 4)) {
+        team = "green";
+      } else if (orangePlayers.length < 4) {
+        team = "orange";
+      } else {
+        return res.status(400).json({ message: "الroom ممتلئة" });
+      }
+
+      const player = await storage.createPlayer(roomId, playerName, team);
+      const updatedRoom = await storage.getRoom(roomId);
+      
+      if (updatedRoom) await broadcastRoom(roomId);
+      res.status(200).json({ room: updatedRoom, player });
+    } catch (err) {
+      console.error("Join room error:", err);
+      if (err instanceof z.ZodError) {
+        res.status(400).json({ message: err.errors[0].message });
+      } else {
+        res.status(500).json({ message: "Internal error: " + (err instanceof Error ? err.message : String(err)) });
+      }
+    }
+  });
+
+  app.get("/api/rooms/:roomId", async (req, res) => {
+    const room = await storage.getRoom(req.params.roomId);
+    if (!room) return res.status(404).json({ message: "Room not found" });
+    res.json(room);
+  });
+
+  app.post("/api/rooms/:roomId/players/:playerId/team", async (req, res) => {
+    try {
+      const { roomId, playerId } = req.params;
+      const { team } = api.rooms.actionChangeTeam.input.parse(req.body);
+      
+      await storage.updatePlayerTeam(playerId, team);
+      await broadcastRoom(roomId);
+      
+      res.status(200).json({ success: true });
+    } catch (err) {
+      res.status(400).json({ message: "Invalid request" });
+    }
+  });
+
+  app.post("/api/rooms/:roomId/start", async (req, res) => {
+    const { roomId } = req.params;
+    await storage.updateRoom(roomId, { status: "playing" });
+    await broadcastRoom(roomId);
+    res.status(200).json({ success: true });
+  });
+
+  app.post("/api/rooms/:roomId/select-cell", async (req, res) => {
+    const { roomId } = req.params;
+    const { cellId } = api.rooms.actionSelectCell.input.parse(req.body);
+    const room = await storage.getRoom(roomId);
+    if (!room) return res.status(404).json({ message: "Room not found" });
+
+    const board = [...room.board];
+    const cellIdx = board.findIndex(c => c.id === cellId);
+    if (cellIdx !== -1) {
+      board[cellIdx].color = "neutral"; // Always reset to neutral/yellow on selection
+    }
+
+    await storage.updateRoom(roomId, { 
+      currentCellId: cellId,
+      board,
+      currentQuestion: null,
+      timerEndsAt: null,
+      buzzerState: { isLocked: true, allowedTeam: "both", pressedBy: null }
+    });
+    await broadcastRoom(roomId);
+    res.status(200).json({ success: true });
+  });
+
+  app.post("/api/rooms/:roomId/ask", async (req, res) => {
+    const { roomId } = req.params;
+    const { question } = api.rooms.actionAskQuestion.input.parse(req.body);
+    // Timer starts only after buzzer is pressed, according to new requirements
+    await storage.updateRoom(roomId, { 
+      currentQuestion: question,
+      timerEndsAt: null,
+      buzzerState: { isLocked: false, allowedTeam: "both", pressedBy: null }
+    });
+    await broadcastRoom(roomId);
+    res.status(200).json({ success: true });
+  });
+
+  app.post("/api/rooms/:roomId/players/:playerId/buzz", async (req, res) => {
+    const { roomId, playerId } = req.params;
+    const room = await storage.getRoom(roomId);
+    if (!room || room.buzzerState.isLocked) return res.status(400).json({ message: "Buzzer locked" });
+    
+    // Only allow buzz if a question exists
+    if (!room.currentQuestion) return res.status(400).json({ message: "No question asked yet" });
+
+    const player = room.players.find(p => p.id === playerId);
+    if (!player || player.team === "host") return res.status(400).json({ message: "Invalid player" });
+
+    if (room.buzzerState.allowedTeam !== "both" && room.buzzerState.allowedTeam !== player.team) {
+      return res.status(400).json({ message: "Not your turn" });
+    }
+
+    const isFirstBuzz = room.buzzerState.allowedTeam === "both";
+    const timerDuration = isFirstBuzz ? 10000 : 30000;
+    const timerEndsAt = new Date(Date.now() + timerDuration);
+    await storage.updateRoom(roomId, {
+      timerEndsAt,
+      buzzerState: {
+        isLocked: true,
+        allowedTeam: room.buzzerState.allowedTeam,
+        pressedBy: {
+          playerId: player.id,
+          name: player.name,
+          team: player.team as "green" | "orange",
+          timestamp: Date.now()
+        }
+      }
+    });
+
+    await broadcastRoom(roomId);
+    res.status(200).json({ success: true });
+  });
+
+  app.post("/api/rooms/:roomId/judge", async (req, res) => {
+    const { roomId } = req.params;
+    const { correctTeam } = api.rooms.actionJudge.input.parse(req.body);
+    
+    let room = await storage.getRoom(roomId);
+    if (!room) return res.status(404).json({ message: "Room not found" });
+
+    if (correctTeam === "none") {
+      // Wrong answer -> Keep buzzer locked and let host decide what to do
+      const pressedBy = room.buzzerState.pressedBy;
+      if (!pressedBy) return res.status(400).json({ message: "No one buzzed" });
+      
+      await storage.updateRoom(roomId, {
+        timerEndsAt: null,
+        buzzerState: { 
+          isLocked: true, 
+          allowedTeam: room.buzzerState.allowedTeam, 
+          pressedBy: null 
+        }
+      });
+    } else {
+      // Correct answer -> color cell
+      if (room.currentCellId) {
+        const board = [...room.board];
+        const cellIdx = board.findIndex(c => c.id === room.currentCellId);
+        if (cellIdx !== -1) {
+          board[cellIdx].color = correctTeam;
+        }
+        
+        const winningPath = checkWin(board, correctTeam as "green" | "orange");
+        if (winningPath) {
+          await storage.updateRoom(roomId, {
+            board,
+            status: "finished",
+            winner: correctTeam,
+            winningCells: winningPath,
+            currentCellId: null,
+            currentQuestion: null,
+            timerEndsAt: null,
+            buzzerState: { isLocked: true, allowedTeam: "both", pressedBy: null }
+          });
+        } else {
+          await storage.updateRoom(roomId, {
+            board,
+            status: "playing", // Stay in playing mode to select next letter
+            currentCellId: null,
+            currentQuestion: null,
+            timerEndsAt: null,
+            buzzerState: { isLocked: true, allowedTeam: "both", pressedBy: null }
+          });
+        }
+      }
+    }
+    
+    await broadcastRoom(roomId);
+    res.status(200).json({ success: true });
+  });
+
+  app.post("/api/rooms/:roomId/transfer", async (req, res) => {
+    const { roomId } = req.params;
+    const { toTeam } = req.body;
+    const room = await storage.getRoom(roomId);
+    if (!room) return res.status(404).json({ message: "Room not found" });
+
+    await storage.updateRoom(roomId, {
+      timerEndsAt: null,
+      buzzerState: { 
+        isLocked: false, 
+        allowedTeam: toTeam, 
+        pressedBy: null 
+      }
+    });
+    await broadcastRoom(roomId);
+    res.status(200).json({ success: true });
+  });
+
+  app.post("/api/rooms/:roomId/cancel-question", async (req, res) => {
+    const { roomId } = req.params;
+    const room = await storage.getRoom(roomId);
+    if (!room) return res.status(404).json({ message: "Room not found" });
+
+    await storage.updateRoom(roomId, {
+      status: "playing",
+      currentQuestion: null,
+      timerEndsAt: null,
+      currentCellId: null,
+      buzzerState: { isLocked: true, allowedTeam: "both", pressedBy: null }
+    });
+    await broadcastRoom(roomId);
+    res.status(200).json({ success: true });
+  });
+
+  app.post("/api/rooms/:roomId/reset", async (req, res) => {
+    const { roomId } = req.params;
+    let room = await storage.getRoom(roomId);
+    if (!room) return res.status(404).json({ message: "Room not found" });
+    
+    // Create new empty board with letters
+    const letters = "أبتثجحخدذرزسشصضطظعغفقكلمنهوي";
+    const board: any[] = [];
+    let letterIndex = 0;
+    for (let r = 0; r < 5; r++) {
+      for (let c = 0; c < 5; c++) {
+        board.push({ 
+          id: `${r}-${c}`, 
+          row: r, 
+          col: c, 
+          color: "neutral",
+          letter: letters[letterIndex % letters.length]
+        });
+        letterIndex++;
+      }
+    }
+
+    await storage.updateRoom(roomId, {
+      status: "waiting",
+      board,
+      currentCellId: null,
+      currentQuestion: null,
+      timerEndsAt: null,
+      buzzerState: { isLocked: true, allowedTeam: "both", pressedBy: null },
+      winner: null,
+      winningCells: null
+    });
+
+    await broadcastRoom(roomId);
+    res.status(200).json({ success: true });
+  });
+
+  return httpServer;
+}
